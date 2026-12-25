@@ -12,7 +12,7 @@ SCOPES = [
 ]
 
 def get_authenticated_youtube_service(persist_refreshed_token=True):
-    creds = Credentials.from_authorized_user_file(TOKEN_FILE, SCOPES)
+    creds = Credentials.from_authorized_user_file(TOKEN_FILE)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
