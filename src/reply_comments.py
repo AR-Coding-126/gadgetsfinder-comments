@@ -145,71 +145,85 @@ def run_comment_responder():
 
     pending_replies = []
     list_failures = 0
-    for vid, info in tracked.items():
+
+    # 1. Check only the latest 15 unseeded videos for initial affiliate comment (saves ~95% YouTube API quota)
+    recent_unseeded = [
+        (vid, info) for vid, info in list(tracked.items())[-15:]
+        if info.get("needs_initial_comment") and vid not in seeded_set
+    ]
+    for vid, info in recent_unseeded:
         try:
             res = youtube.commentThreads().list(
-                part="snippet,replies",
+                part="snippet",
                 videoId=vid,
                 maxResults=20,
                 textFormat="plainText",
             ).execute()
         except Exception as e:
-            list_failures += 1
-            print(f"[Comment Responder] Could not list comments for {vid}: {e}")
+            print(f"[Comment Responder] Initial comment check deferred for {vid}: {e}")
             continue
-
-        # Auto-post initial affiliate comment once a Scheduled Short becomes Public
-        if info.get("needs_initial_comment") and vid not in seeded_set:
-            has_own_top = any(
-                it["snippet"]["topLevelComment"]["snippet"].get("authorChannelId", {}).get("value") == my_channel_id
-                for it in res.get("items", [])
-            )
-            if has_own_top:
+        has_own_top = any(
+            it["snippet"]["topLevelComment"]["snippet"].get("authorChannelId", {}).get("value") == my_channel_id
+            for it in res.get("items", [])
+        )
+        if has_own_top:
+            seeded_set.add(vid)
+            replied_log["seeded_videos"] = sorted(seeded_set)
+            save_json(REPLIED_LOG_PATH, replied_log)
+        else:
+            try:
+                init_msg = f"🛒 Grab '{info['product_name']}' on Amazon 👉 {info['affiliate_url']}"
+                youtube.commentThreads().insert(
+                    part="snippet",
+                    body={"snippet": {"videoId": vid, "topLevelComment": {"snippet": {"textOriginal": init_msg}}}},
+                ).execute()
                 seeded_set.add(vid)
                 replied_log["seeded_videos"] = sorted(seeded_set)
                 save_json(REPLIED_LOG_PATH, replied_log)
-            else:
-                try:
-                    init_msg = f"🛒 Grab '{info['product_name']}' on Amazon 👉 {info['affiliate_url']}"
-                    youtube.commentThreads().insert(
-                        part="snippet",
-                        body={"snippet": {"videoId": vid, "topLevelComment": {"snippet": {"textOriginal": init_msg}}}},
-                    ).execute()
-                    seeded_set.add(vid)
-                    replied_log["seeded_videos"] = sorted(seeded_set)
-                    save_json(REPLIED_LOG_PATH, replied_log)
-                    print(f"✅ [Comment Responder] Posted initial affiliate comment on newly-Public {vid}")
-                except Exception as seed_err:
-                    print(f"⚠️ [Comment Responder] Initial comment deferred for {vid}: {seed_err}")
+                print(f"✅ [Comment Responder] Posted initial affiliate comment on newly-Public {vid}")
+            except Exception as seed_err:
+                print(f"⚠️ [Comment Responder] Initial comment deferred for {vid}: {seed_err}")
 
-        for item in res.get("items", []):
-            top = item["snippet"]["topLevelComment"]
-            cid = top["id"]
-            top_snip = top["snippet"]
-            author_id = top_snip.get("authorChannelId", {}).get("value")
+    # 2. Fetch latest 100 comments across the ENTIRE channel in 1 API call (1 quota unit instead of 180+)
+    try:
+        ch_threads = youtube.commentThreads().list(
+            part="snippet,replies",
+            allThreadsRelatedToChannelId=my_channel_id,
+            maxResults=100,
+            order="time",
+            textFormat="plainText",
+        ).execute()
+    except Exception as e:
+        raise RuntimeError(f"Could not list channel comments (auth/quota/API problem): {e}") from e
 
-            if cid in replied_set or (my_channel_id and author_id == my_channel_id):
-                continue
+    for item in ch_threads.get("items", []):
+        top = item["snippet"]["topLevelComment"]
+        cid = top["id"]
+        top_snip = top["snippet"]
+        vid = top_snip.get("videoId") or item["snippet"].get("videoId")
+        info = tracked.get(vid)
+        if not info:
+            continue
+        author_id = top_snip.get("authorChannelId", {}).get("value")
 
-            already_replied_on_yt = any(
-                r["snippet"].get("authorChannelId", {}).get("value") == my_channel_id
-                for r in item.get("replies", {}).get("comments", [])
-            )
-            if already_replied_on_yt:
-                replied_set.add(cid)
-                continue
+        if cid in replied_set or (my_channel_id and author_id == my_channel_id):
+            continue
 
-            pending_replies.append({
-                "comment_id": cid,
-                "video_id": vid,
-                "text": top_snip.get("textDisplay", ""),
-                "product_name": info["product_name"],
-                "affiliate_url": info["affiliate_url"],
-            })
+        already_replied_on_yt = any(
+            r["snippet"].get("authorChannelId", {}).get("value") == my_channel_id
+            for r in item.get("replies", {}).get("comments", [])
+        )
+        if already_replied_on_yt:
+            replied_set.add(cid)
+            continue
 
-    # If EVERY video failed to list (expired token, quota exceeded, API outage) make the run fail loudly.
-    if list_failures and list_failures == len(tracked):
-        raise RuntimeError(f"Could not list comments for any of the {len(tracked)} tracked videos (auth/quota/API problem).")
+        pending_replies.append({
+            "comment_id": cid,
+            "video_id": vid,
+            "text": top_snip.get("textDisplay", ""),
+            "product_name": info["product_name"],
+            "affiliate_url": info["affiliate_url"],
+        })
 
     # Zero-token early exit if no new unanswered comments exist
     if not pending_replies:
