@@ -73,6 +73,7 @@ def get_tracked_videos():
                                 tracked[vid] = {
                                     "product_name": row[3].strip() or "this product",
                                     "affiliate_url": aff,
+                                    "needs_initial_comment": True,
                                 }
         except Exception:
             pass
